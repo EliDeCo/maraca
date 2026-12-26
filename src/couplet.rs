@@ -108,7 +108,7 @@ pub fn parse_couplet_json(raw: &str) -> Result<CoupletReport> {
         version: v
             .get("version")
             .and_then(|x| x.as_str())
-            .unwrap_or("0.7.0")
+            .unwrap_or("0.8.0")
             .to_string(),
         ..Default::default()
     };

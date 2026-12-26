@@ -1128,7 +1128,7 @@ mod tests {
         d
     }
 
-    fn write_dep(dir: &Path, name: &str, lib_rt: &str, extra_antt: Option<&str>) {
+    fn write_dep(dir: &Path, name: &str, lib_rt: &str, extra_antt: Option<&str>, ext: &str) {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(
             dir.join("Seed.toml"),
@@ -1138,21 +1138,32 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(dir.join("src/lib.rt"), lib_rt).unwrap();
+        fs::write(dir.join(format!("src/lib.{ext}")), lib_rt).unwrap();
         if let Some(antt) = extra_antt {
             fs::create_dir_all(dir.join("proofs")).unwrap();
             fs::write(dir.join("proofs/Lib.antt"), antt).unwrap();
         }
     }
 
+    ///Helper for testing all combinations of file extentions
+    fn for_each_ext(check: impl Fn(&str, &str)) {
+        for app in ["rt", "rs"] {
+            for dep in ["rt", "rs"] {
+                println!("testing main.{app} + lib.{dep}");
+                check(app, dep);
+            }
+        }
+    }
+
     #[test]
     fn used_functional_allows_partial_crate_when_called_fns_are_verified() {
-        let root = mk_tmp("used-ok");
-        let dep = mk_tmp("used-ok-dep");
-        write_dep(
-            &dep,
-            "partial_lib",
-            r#"
+        for_each_ext(|app_ext, dep_ext| {
+            let root = mk_tmp("used-ok");
+            let dep = mk_tmp("used-ok-dep");
+            write_dep(
+                &dep,
+                "partial_lib",
+                r#"
 #[total]
 pub fn verified_add(a: u64, b: u64) -> u64
     requires { a + b < 1000 }
@@ -1165,15 +1176,16 @@ pub fn unverified_helper(x: u64) -> u64 {
     x + 1
 }
 "#,
-            None,
-        );
-        fs::write(
-            root.join("src/main.rt"),
-            "use partial_lib::verified_add;\npub fn main() { let _ = verified_add(1, 2); }\n",
-        )
-        .unwrap();
+                None,
+                dep_ext,
+            );
+            fs::write(
+                root.join(format!("src/main.{app_ext}")),
+                "use partial_lib::verified_add;\npub fn main() { let _ = verified_add(1, 2); }\n",
+            )
+            .unwrap();
 
-        let manifest = Manifest::from_str(
+            let manifest = Manifest::from_str(
             r#"
 [seed]
 name = "app"
@@ -1186,46 +1198,48 @@ license = "Apache-2.0"
 [policy]
 level = "used_functional"
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let mut res = Resolution::default();
-        res.insert_for_test("partial_lib", "0.1.0", dep.clone(), true);
+            let mut res = Resolution::default();
+            res.insert_for_test("partial_lib", "0.1.0", dep.clone(), true);
 
-        // Calling only `verified_add` PASSES `used_functional`!
-        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
-        assert!(report.passed, "expected pass, got: {:?}", report.violations);
-        assert_eq!(report.dependencies[0].called_fns.len(), 1);
-        assert!(report.dependencies[0].called_fns[0].functionally_verified);
+            // Calling only `verified_add` PASSES `used_functional`!
+            let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+            assert!(report.passed, "expected pass, got: {:?}", report.violations);
+            assert_eq!(report.dependencies[0].called_fns.len(), 1);
+            assert!(report.dependencies[0].called_fns[0].functionally_verified);
 
-        // Under `full_functional`, the SAME dep MUST FAIL because `unverified_helper` lacks ensures!
-        let strict_report =
-            audit_workspace(&root, &manifest, &res, Some(TrustLevel::FullFunctional), None).unwrap();
-        assert!(!strict_report.passed);
-        assert!(strict_report.violations[0].contains("unverified_helper"));
+            // Under `full_functional`, the SAME dep MUST FAIL because `unverified_helper` lacks ensures!
+            let strict_report =
+                audit_workspace(&root, &manifest, &res, Some(TrustLevel::FullFunctional), None).unwrap();
+            assert!(!strict_report.passed);
+            assert!(strict_report.violations[0].contains("unverified_helper"));
 
-        // Now call `unverified_helper` -> `used_functional` MUST FAIL!
-        fs::write(
-            root.join("src/main.rt"),
-            "pub fn main() { let _ = partial_lib::unverified_helper(5); }\n",
-        )
-        .unwrap();
-        let bad_report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
-        assert!(!bad_report.passed);
-        assert!(bad_report.violations[0].contains("partial_lib::unverified_helper"));
+            // Now call `unverified_helper` -> `used_functional` MUST FAIL!
+            fs::write(
+                root.join(format!("src/main.{app_ext}")),
+                "pub fn main() { let _ = partial_lib::unverified_helper(5); }\n",
+            )
+            .unwrap();
+            let bad_report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+            assert!(!bad_report.passed);
+            assert!(bad_report.violations[0].contains("partial_lib::unverified_helper"));
 
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&dep);
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&dep);
+            });
     }
 
     #[test]
     fn zero_trust_blocks_axioms_foreign_and_unsafe_unless_allowlisted() {
-        let root = mk_tmp("zt-block");
-        let dep = mk_tmp("zt-dep");
-        write_dep(
-            &dep,
-            "risky_lib",
-            r#"
+        for_each_ext(|_, dep_ext| {
+            let root = mk_tmp("zt-block");
+            let dep = mk_tmp("zt-dep");
+            write_dep(
+                &dep,
+                "risky_lib",
+                r#"
 extern "C" { fn foo(); }
 #[unconfined]
 pub fn run_it() -> u64
@@ -1234,11 +1248,12 @@ pub fn run_it() -> u64
     unsafe { 0 }
 }
 "#,
-            Some("axiom Custom.Trust.lem : 0 == 0\n"),
-        );
+                Some("axiom Custom.Trust.lem : 0 == 0\n"),
+                dep_ext
+            );
 
-        let manifest = Manifest::from_str(
-            r#"
+            let manifest = Manifest::from_str(
+                r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1250,22 +1265,22 @@ license = "Apache-2.0"
 [audit]
 level = "strict"
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let mut res = Resolution::default();
-        res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
+            let mut res = Resolution::default();
+            res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
 
-        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
-        assert!(!report.passed);
-        assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
-        assert!(report.violations.iter().any(|v| v.contains("foreign")));
-        assert!(report.violations.iter().any(|v| v.contains("unsafe")));
-        assert!(report.violations.iter().any(|v| v.contains("unconfined")));
+            let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+            assert!(!report.passed);
+            assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
+            assert!(report.violations.iter().any(|v| v.contains("foreign")));
+            assert!(report.violations.iter().any(|v| v.contains("unsafe")));
+            assert!(report.violations.iter().any(|v| v.contains("unconfined")));
 
-        // Allowlisting every specific risk makes it pass!
-        let allowed_manifest = Manifest::from_str(
-            r#"
+            // Allowlisting every specific risk makes it pass!
+            let allowed_manifest = Manifest::from_str(
+                r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1281,12 +1296,13 @@ allow-foreign = ["risky_lib"]
 allow-unsafe = ["risky_lib"]
 allow-unconfined = ["risky_lib"]
 "#,
-        )
-        .unwrap();
-        let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
-        assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
+            )
+            .unwrap();
+            let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
+            assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
 
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&dep);
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&dep);
+        });
     }
 }

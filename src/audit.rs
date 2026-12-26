@@ -794,7 +794,7 @@ fn header_has_functional_contract(lines: &[&str], start_idx: usize) -> bool {
     has_contract
 }
 
-/// Extract every call from `project_root/src/**/*.rt` into any dependency in `dep_names`.
+/// Extract every call from `project_root/src/**/*.rt` and `.rs` into any dependency in `dep_names`.
 pub fn extract_called_dep_functions(
     project_root: &Path,
     dep_names: &BTreeSet<String>,
@@ -802,12 +802,13 @@ pub fn extract_called_dep_functions(
     if dep_names.is_empty() {
         return Vec::new();
     }
-    let mut rt_files = Vec::new();
-    collect_files_with_ext(&project_root.join("src"), "rt", &mut rt_files);
-    rt_files.sort();
+    let mut app_files = Vec::new();
+    collect_files_with_ext(&project_root.join("src"), "rt", &mut app_files);
+    collect_files_with_ext(&project_root.join("src"), "rs", &mut app_files);
+    app_files.sort();
 
     let mut sites = Vec::new();
-    for path in rt_files {
+    for path in app_files {
         let rel = path
             .strip_prefix(project_root)
             .unwrap_or(&path)
@@ -1225,14 +1226,69 @@ level = "used_functional"
     }
 
     #[test]
+    fn used_functional_rejects_calls_into_rust_deps() {
+        for app_ext in ["rt", "rs"] {
+            let dep_ext: &str = "rs";
+            println!("testing main.{app_ext} + lib.{dep_ext}");
+            let root = mk_tmp("used-ok-rust");
+            let dep = mk_tmp("used-ok-dep-rust");
+            write_dep(
+                &dep,
+                "rust_lib",
+                r#"
+pub fn rust_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#,
+                None,
+                dep_ext,
+            );
+            fs::write(
+                root.join(format!("src/main.{app_ext}")),
+                "use rust_lib::rust_add;\npub fn main() { let _ = rust_add(1, 2); }\n",
+            )
+            .unwrap();
+
+            let manifest = Manifest::from_str(
+                r#"
+[seed]
+name = "app"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+description = "Test app with used_functional policy"
+license = "Apache-2.0"
+
+[policy]
+level = "used_functional"
+"#,
+            )
+            .unwrap();
+
+            let mut res = Resolution::default();
+            res.insert_for_test("rust_lib", "0.1.0", dep.clone(), true);
+
+            // Should fail under `used_functional` as rust files cannot have contracts!
+            let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+            assert!(!report.passed);
+            assert!(report.violations[0].contains("rust_lib::rust_add"));
+
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&dep);
+        }
+    }
+    
+    #[test]
     fn zero_trust_blocks_axioms_foreign_and_unsafe_unless_allowlisted() {
-        let dep_ext: &str = "rt";
-        let root = mk_tmp("zt-block");
-        let dep = mk_tmp("zt-dep");
-        write_dep(
-            &dep,
-            "risky_lib",
-            r#"
+        for dep_ext in ["rt", "rs"] {
+            println!("testing lib.{dep_ext}");
+            let root = mk_tmp("zt-block");
+            let dep = mk_tmp("zt-dep");
+            match dep_ext {
+                "rt" => write_dep(
+                    &dep,
+                    "risky_lib",
+                    r#"
 unsafe extern "C" { fn foo(); }
 #[unconfined]
 pub fn run_it() -> u64
@@ -1241,12 +1297,26 @@ pub fn run_it() -> u64
     unsafe { 0 }
 }
 "#,
-            Some("axiom Custom.Trust.lem : 0 == 0\n"),
-            dep_ext,
-        );
+                    Some("axiom Custom.Trust.lem : 0 == 0\n"),
+                    dep_ext,
+                ),
+                "rs" => write_dep(
+                    &dep,
+                    "risky_lib",
+                    r#"
+unsafe extern "C" { fn foo(); }
+pub fn run_it() -> u64 {
+    unsafe { 0 }
+}
+"#,
+                    None,
+                    dep_ext,
+                ),
+                other => panic!("Invalid file extension: {other}")
+            }
 
-        let manifest = Manifest::from_str(
-            r#"
+            let manifest = Manifest::from_str(
+                r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1258,22 +1328,34 @@ license = "Apache-2.0"
 [audit]
 level = "strict"
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let mut res = Resolution::default();
-        res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
+            let mut res = Resolution::default();
+            res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
 
-        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
-        assert!(!report.passed);
-        assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
-        assert!(report.violations.iter().any(|v| v.contains("foreign")));
-        assert!(report.violations.iter().any(|v| v.contains("unsafe")));
-        assert!(report.violations.iter().any(|v| v.contains("unconfined")));
+            let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+            assert!(!report.passed);
+            if dep_ext == "rt" {
+                assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
+                assert!(report.violations.iter().any(|v| v.contains("unconfined")));
+            } else {
+                //should catch missing contract in rust dependencies
+                assert!(report.violations.iter().any(|v| v.contains("missing on: run_it")));
+            }
+            assert!(report.violations.iter().any(|v| v.contains("foreign")));
+            assert!(report.violations.iter().any(|v| v.contains("unsafe")));
+            
+            //`.rs` dependencies get allow_partial as they cannot have contracts
+            let allow_partial = if dep_ext == "rs" {
+                "allow-partial-deps = [\"risky_lib\"]"
+            } else {
+                ""
+            };
 
-        // Allowlisting every specific risk makes it pass!
-        let allowed_manifest = Manifest::from_str(
-            r#"
+            // Allowlisting every specific risk makes it pass!
+            let allowed_manifest = Manifest::from_str(&format!(
+                r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1288,14 +1370,16 @@ allow-axioms = ["Custom.Trust.lem"]
 allow-foreign = ["risky_lib"]
 allow-unsafe = ["risky_lib"]
 allow-unconfined = ["risky_lib"]
+{allow_partial}
 "#,
-        )
-        .unwrap();
-        let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
-        assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
+            ))
+            .unwrap();
+            let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
+            assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
 
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&dep);
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&dep);
+        }
     }
 }
 

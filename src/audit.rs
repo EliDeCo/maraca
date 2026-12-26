@@ -634,7 +634,8 @@ fn analyze_rt_source(src: &str) -> RtSourceInfo {
         if line.is_empty() {
             continue;
         }
-        if contains_word(line, "extern") {
+                                                        //prevents incorrect flagging of rust files
+        if contains_word(line, "extern") && !line.contains("extern crate") {
             info.foreign_count += 1;
         }
         if contains_word(line, "unsafe") {

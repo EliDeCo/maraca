@@ -522,6 +522,41 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show a seed's deterministic 0-100 verification-first quality score and breakdown
+    Score {
+        /// Seed name
+        name: String,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show top-ranked seeds by quality score, downloads, newest, or verification tier
+    Rankings {
+        /// Sort order: score (default), downloads, newest, or verified
+        #[arg(long, default_value = "score")]
+        sort: String,
+        /// Filter by proof tier (e.g. full_spec, partial_spec, memory_safe_total)
+        #[arg(long)]
+        tier: Option<String>,
+        /// Filter by seed kind (lib, bin, root)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional search query filter
+        #[arg(short, long)]
+        query: Option<String>,
+        /// Maximum number of ranked entries to display (1-100)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify and publish the seed to the registry
     Publish {
         /// Publish every member in `[workspace]` in topological dependency order
@@ -1004,6 +1039,24 @@ fn run_cli() -> Result<()> {
         }
         Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
         Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
+        Command::Score { name, registry, json } => cmd_score(&name, &registry, json),
+        Command::Rankings {
+            sort,
+            tier,
+            kind,
+            query,
+            limit,
+            registry,
+            json,
+        } => cmd_rankings(
+            &sort,
+            tier.as_deref(),
+            kind.as_deref(),
+            query.as_deref(),
+            limit,
+            &registry,
+            json,
+        ),
         Command::Publish { workspace, registry, token, oidc, dir, skip_verify, rattle_dir, json } => {
             if workspace {
                 run_over_workspace(|member_dir| {
@@ -1075,6 +1128,8 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::Search { json, .. }
         | Command::Info { json, .. }
         | Command::Inspect { json, .. }
+        | Command::Score { json, .. }
+        | Command::Rankings { json, .. }
         | Command::Diff { json, .. }
         | Command::Publish { json, .. }
         | Command::Doctor { json, .. }
@@ -3973,6 +4028,124 @@ fn truncate(s: &str, n: usize) -> String {
         let cut: String = s.chars().take(n.saturating_sub(1)).collect();
         format!("{}…", cut)
     }
+}
+
+fn render_score_bar(score: u64, max: u64, width: usize) -> String {
+    let filled = if max == 0 {
+        0
+    } else {
+        ((score.min(max) * width as u64) + max / 2) / max
+    } as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn cmd_score(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+    let sc = reg.seed_score(name)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sc)?);
+        return Ok(());
+    }
+    let sname = sc["seed"].as_str().unwrap_or(name);
+    let ver = sc["version"].as_str().unwrap_or("?");
+    let score = sc["score"].as_u64().unwrap_or(0);
+    let max_score = sc["max_score"].as_u64().unwrap_or(100);
+    let grade = sc["grade"].as_str().unwrap_or("-");
+    let tier = sc["proof_tier"].as_str().unwrap_or("-");
+    println!(
+        "{} v{} — Quality Score: {}/{} (Grade {}) [tier: {}]",
+        sname, ver, score, max_score, grade, tier
+    );
+    let dims = [
+        ("Verification", "verification"),
+        ("Audit & Closure", "audit"),
+        ("Rigor & Benches", "rigor"),
+        ("Ecosystem", "ecosystem"),
+    ];
+    for (label, key) in dims {
+        let d = &sc["dimensions"][key];
+        let ds = d["score"].as_u64().unwrap_or(0);
+        let dm = d["max"].as_u64().unwrap_or(1);
+        let summary = d["summary"].as_str().unwrap_or("");
+        println!(
+            "  {:<16} {:>2}/{:<2}  [{}]  {}",
+            label,
+            ds,
+            dm,
+            render_score_bar(ds, dm, 16),
+            summary
+        );
+    }
+    println!(
+        "  Badge: {}/badge/{}.svg?metric=score",
+        url.trim_end_matches('/'),
+        sname
+    );
+    Ok(())
+}
+
+fn cmd_rankings(
+    sort: &str,
+    tier: Option<&str>,
+    kind: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    registry_flag: &Option<String>,
+    json: bool,
+) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+    let resp = reg.rankings(sort, tier, kind, query, limit)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    let total = resp["total"].as_u64().unwrap_or(0);
+    let items = resp["rankings"]
+        .as_array()
+        .or_else(|| resp["seeds"].as_array());
+    println!(
+        "maraca.dev rankings (sort={}, total={})",
+        sort, total
+    );
+    let Some(list) = items else {
+        println!("  (no results)");
+        return Ok(());
+    };
+    if list.is_empty() {
+        println!("  (no matching seeds)");
+        return Ok(());
+    }
+    println!(
+        "  {:>3}  {:<32} {:<8} {:<8} {:<18} {:>9}",
+        "#", "SEED", "VERSION", "SCORE", "TIER", "DOWNLOADS"
+    );
+    for (i, item) in list.iter().enumerate() {
+        let rank = item["rank"].as_u64().unwrap_or((i + 1) as u64);
+        let name = item["name"].as_str().unwrap_or("?");
+        let ver = item["latest_version"]
+            .as_str()
+            .or_else(|| item["version"].as_str())
+            .unwrap_or("?");
+        let score = item["score"].as_u64().unwrap_or(0);
+        let grade = item["grade"].as_str().unwrap_or("-");
+        let t = item["proof_tier"].as_str().unwrap_or("-");
+        let dl = item["downloads"].as_u64().unwrap_or(0);
+        let name_trunc = if name.len() > 32 {
+            format!("{}…", &name[..31])
+        } else {
+            name.to_string()
+        };
+        println!(
+            "  {:>3}  {:<32} {:<8} {:>2} ({:<2})  {:<18} {:>9}",
+            rank, name_trunc, ver, score, grade, t, dl
+        );
+    }
+    Ok(())
 }
 
 fn cmd_info(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {

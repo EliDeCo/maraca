@@ -449,6 +449,34 @@ impl Registry {
         self.get_json(&format!("/api/v1/seeds/{}/interface", urlencode(name)))
     }
 
+    pub fn seed_score(&self, name: &str) -> Result<serde_json::Value> {
+        self.get_json(&format!("/api/v1/seeds/{}/score", urlencode(name)))
+    }
+
+    pub fn rankings(
+        &self,
+        sort: &str,
+        tier: Option<&str>,
+        kind: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let mut params: Vec<String> = vec![
+            format!("sort={}", urlencode(sort)),
+            format!("limit={}", limit.clamp(1, 100)),
+        ];
+        if let Some(t) = tier.filter(|s| !s.trim().is_empty()) {
+            params.push(format!("tier={}", urlencode(t.trim())));
+        }
+        if let Some(k) = kind.filter(|s| !s.trim().is_empty()) {
+            params.push(format!("kind={}", urlencode(k.trim())));
+        }
+        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            params.push(format!("q={}", urlencode(q.trim())));
+        }
+        self.get_json(&format!("/api/v1/rankings?{}", params.join("&")))
+    }
+
     /// Download a seed tarball; returns `(bytes, sha256_hex)` with the
     /// `X-Seed-Sha256` header verified when present.
     pub fn download_seed(&self, name: &str, version: &str) -> Result<(Vec<u8>, String)> {

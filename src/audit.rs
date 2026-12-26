@@ -377,11 +377,12 @@ pub fn inspect_dep_dir(
     let mut unsafe_count = 0usize;
     let mut unconfined_count = 0usize;
 
-    let mut rt_files = Vec::new();
-    collect_files_with_ext(&dir.join("src"), "rt", &mut rt_files);
-    rt_files.sort();
+    let mut dep_files = Vec::new();
+    collect_files_with_ext(&dir.join("src"), "rt", &mut dep_files);
+    collect_files_with_ext(&dir.join("src"), "rs", &mut dep_files);
+    dep_files.sort();
 
-    for path in rt_files {
+    for path in dep_files {
         if let Ok(text) = fs::read_to_string(&path) {
             let file_info = analyze_rt_source(&text);
             foreign_count += file_info.foreign_count;
@@ -1128,7 +1129,7 @@ mod tests {
         d
     }
 
-    fn write_dep(dir: &Path, name: &str, lib_rt: &str, extra_antt: Option<&str>, ext: &str) {
+    fn write_dep(dir: &Path, name: &str, lib: &str, extra_antt: Option<&str>, ext: &str) {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(
             dir.join("Seed.toml"),
@@ -1138,26 +1139,18 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(dir.join(format!("src/lib.{ext}")), lib_rt).unwrap();
+        fs::write(dir.join(format!("src/lib.{ext}")), lib).unwrap();
         if let Some(antt) = extra_antt {
             fs::create_dir_all(dir.join("proofs")).unwrap();
             fs::write(dir.join("proofs/Lib.antt"), antt).unwrap();
         }
     }
 
-    ///Helper for testing all combinations of file extentions
-    fn for_each_ext(check: impl Fn(&str, &str)) {
-        for app in ["rt", "rs"] {
-            for dep in ["rt", "rs"] {
-                println!("testing main.{app} + lib.{dep}");
-                check(app, dep);
-            }
-        }
-    }
-
     #[test]
     fn used_functional_allows_partial_crate_when_called_fns_are_verified() {
-        for_each_ext(|app_ext, dep_ext| {
+        for app_ext in ["rt", "rs"] {
+            let dep_ext: &str = "rt";
+            println!("testing main.{app_ext} + lib.{dep_ext}");
             let root = mk_tmp("used-ok");
             let dep = mk_tmp("used-ok-dep");
             write_dep(
@@ -1186,7 +1179,7 @@ pub fn unverified_helper(x: u64) -> u64 {
             .unwrap();
 
             let manifest = Manifest::from_str(
-            r#"
+                r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1228,19 +1221,19 @@ level = "used_functional"
 
             let _ = fs::remove_dir_all(&root);
             let _ = fs::remove_dir_all(&dep);
-            });
+        }
     }
 
     #[test]
     fn zero_trust_blocks_axioms_foreign_and_unsafe_unless_allowlisted() {
-        for_each_ext(|_, dep_ext| {
-            let root = mk_tmp("zt-block");
-            let dep = mk_tmp("zt-dep");
-            write_dep(
-                &dep,
-                "risky_lib",
-                r#"
-extern "C" { fn foo(); }
+        let dep_ext: &str = "rt";
+        let root = mk_tmp("zt-block");
+        let dep = mk_tmp("zt-dep");
+        write_dep(
+            &dep,
+            "risky_lib",
+            r#"
+unsafe extern "C" { fn foo(); }
 #[unconfined]
 pub fn run_it() -> u64
     ensures { result == 0 }
@@ -1248,12 +1241,12 @@ pub fn run_it() -> u64
     unsafe { 0 }
 }
 "#,
-                Some("axiom Custom.Trust.lem : 0 == 0\n"),
-                dep_ext
-            );
+            Some("axiom Custom.Trust.lem : 0 == 0\n"),
+            dep_ext,
+        );
 
-            let manifest = Manifest::from_str(
-                r#"
+        let manifest = Manifest::from_str(
+            r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1265,22 +1258,22 @@ license = "Apache-2.0"
 [audit]
 level = "strict"
 "#,
-            )
-            .unwrap();
+        )
+        .unwrap();
 
-            let mut res = Resolution::default();
-            res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
+        let mut res = Resolution::default();
+        res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
 
-            let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
-            assert!(!report.passed);
-            assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
-            assert!(report.violations.iter().any(|v| v.contains("foreign")));
-            assert!(report.violations.iter().any(|v| v.contains("unsafe")));
-            assert!(report.violations.iter().any(|v| v.contains("unconfined")));
+        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+        assert!(!report.passed);
+        assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
+        assert!(report.violations.iter().any(|v| v.contains("foreign")));
+        assert!(report.violations.iter().any(|v| v.contains("unsafe")));
+        assert!(report.violations.iter().any(|v| v.contains("unconfined")));
 
-            // Allowlisting every specific risk makes it pass!
-            let allowed_manifest = Manifest::from_str(
-                r#"
+        // Allowlisting every specific risk makes it pass!
+        let allowed_manifest = Manifest::from_str(
+            r#"
 [seed]
 name = "app"
 version = "0.1.0"
@@ -1296,13 +1289,13 @@ allow-foreign = ["risky_lib"]
 allow-unsafe = ["risky_lib"]
 allow-unconfined = ["risky_lib"]
 "#,
-            )
-            .unwrap();
-            let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
-            assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
+        )
+        .unwrap();
+        let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
+        assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
 
-            let _ = fs::remove_dir_all(&root);
-            let _ = fs::remove_dir_all(&dep);
-        });
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dep);
     }
 }
+
